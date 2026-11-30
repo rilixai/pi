@@ -169,7 +169,17 @@ def judge_implementation() -> dict:
 def extract_all_file_contents(
     output_dir: Path, diagnostics: dict | None = None,
 ) -> str:
-    parts = []
+    return join_file_contents(extract_file_contents(output_dir, diagnostics))
+
+
+def join_file_contents(files: list[tuple[str, str]]) -> str:
+    return "\n".join(f"=== FILE: {path} ===\n{content}\n" for path, content in files)
+
+
+def extract_file_contents(
+    output_dir: Path, diagnostics: dict | None = None,
+) -> list[tuple[str, str]]:
+    files = []
     for file_path in sorted(output_dir.rglob("*")):
         if not file_path.is_file():
             continue
@@ -183,8 +193,8 @@ def extract_all_file_contents(
             record["error"] = str(exc)
             raise ExtractionError(f"{record['path']}: {exc}") from exc
         record["characters"] = len(content)
-        parts.append(f"=== FILE: {record['path']} ===\n{content}\n")
-    return "\n".join(parts)
+        files.append((record["path"], content))
+    return files
 
 
 def rubric_needs_vision(rubric: dict) -> bool:

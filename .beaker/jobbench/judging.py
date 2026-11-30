@@ -1,7 +1,7 @@
 """Structured rubric calls using JobBench's prompt and result layout (Apache-2.0).
 
 The criteria and result layout follow vendor/jobbench/eval/judge.py. The adapter
-checks the complete request's context budget; extraction, vision selection,
+fits file text to the request's context budget; extraction, vision selection,
 JSON recovery, and score aggregation still use that module.
 """
 
@@ -67,18 +67,112 @@ class RubricRequest:
     context: dict[str, int | str]
 
 
-def prepare_rubric(rubric: Rubric, text: str, model: str, images: list[tuple[str, str]]) -> RubricRequest:
-    """Prepare the full prompt and reject oversized inputs before any judge calls."""
+def prepare_rubrics(
+    rubrics: list[Rubric], files: list[tuple[str, str]], model: str, images: list[tuple[str, str]],
+    extraction: dict[str, Any],
+) -> list[RubricRequest]:
+    """Prepare every rubric, shortening only the largest files when the complete text would not fit."""
+    window = context_window(model)
+    encoding = tiktoken.get_encoding("o200k_base")
+    tokens = [encoding.encode_ordinary(content) for _, content in files]
+    framing = official_judge.join_file_contents([(path, "") for path, _ in files])
+    budget = min(file_token_budget(rubric, framing, model, images, window, encoding) for rubric in rubrics)
+    cap = file_token_cap([len(file_tokens) for file_tokens in tokens], budget)
+    if cap is not None:
+        records = {record["path"]: record for record in extraction.get("files", [])}
+        fitted = []
+        for (path, content), file_tokens in zip(files, tokens):
+            if len(file_tokens) > cap:
+                content, kept = shorten(file_tokens, cap, encoding)
+                records[path]["judge_truncation"] = {"tokens": len(file_tokens), "kept_tokens": kept}
+            fitted.append((path, content))
+        files = fitted
+    text = official_judge.join_file_contents(files)
+    return [prepare_rubric(rubric, text, model, images) for rubric in rubrics]
+
+
+def context_window(model: str) -> int:
+    """Return the verified context window, failing closed for unreviewed judge models."""
     # Limits checked 2026-11-18: https://developers.openai.com/api/docs/models/gpt-6-luna
     # A different scorer must have its budget reviewed explicitly, including vision.
     if model not in ("gpt-6-luna", "openai:gpt-6-luna"):
         raise ValueError(f"No verified JobBench context budget for judge model {model!r}")
-    context_window = 1_050_000
+    return 1_050_000
+
+
+# Auto detail: reserve the full 30k-patch budget x 1.2 per image, rather
+# than counting base64 as text. See the OpenAI images-vision guide.
+IMAGE_RESERVE_TOKENS = 36_000
+SAFETY_BASE_TOKENS = 4096
+
+
+# Covers tokens merged or split where file texts join, plus each truncation marker.
+FIT_MARGIN_TOKENS = 2048
+
+
+def file_token_budget(
+    rubric: Rubric, framing: str, model: str, images: list[tuple[str, str]], window: int, encoding: tiktoken.Encoding,
+) -> int:
+    """Largest file-content token count that keeps this rubric's request within the window."""
+    messages = rubric_messages(rubric, framing, images)
+    text_tokens, image_count = request_tokens(messages, rubric_response_format(len(rubric.criterion)), encoding)
+    fixed = image_count * IMAGE_RESERVE_TOKENS + SAFETY_BASE_TOKENS + MAX_JUDGE_COMPLETION_TOKENS
+    # Inverts the reserve in prepare_rubric(): total = text + ceil(0.1 * text) + fixed.
+    return math.floor((window - fixed - 1) / 1.1) - text_tokens - FIT_MARGIN_TOKENS
+
+
+def file_token_cap(sizes: list[int], budget: int) -> int | None:
+    """Largest per-file cap whose capped total fits the budget, or None when everything fits."""
+    if sum(sizes) <= budget:
+        return None
+    remaining = max(budget, 0)
+    ordered = sorted(sizes)
+    for position, size in enumerate(ordered):
+        left = len(ordered) - position
+        if size * left > remaining:
+            return remaining // left
+        remaining -= size
+    raise AssertionError("unreachable: the sizes exceed the budget")
+
+
+def shorten(tokens: list[int], cap: int, encoding: tiktoken.Encoding) -> tuple[str, int]:
+    """Keep whole lines from the start and end of a file within cap tokens, marking the omitted middle."""
+    head = encoding.decode(tokens[: cap * 2 // 3])
+    tail = encoding.decode(tokens[len(tokens) - (cap - cap * 2 // 3):]) if cap else ""
+    head = head[: head.rfind("\n") + 1] if "\n" in head else head
+    tail = tail[tail.find("\n") + 1:] if "\n" in tail else tail
+    kept = len(encoding.encode_ordinary(head)) + len(encoding.encode_ordinary(tail))
+    marker = (f"[JUDGE INPUT TRUNCATED: {len(tokens) - kept:,} of {len(tokens):,} tokens were omitted "
+              "from the middle of this file to fit the judge context window. The start and end are shown.]")
+    return f"{head}\n{marker}\n{tail}", kept
+
+
+def prepare_rubric(rubric: Rubric, text: str, model: str, images: list[tuple[str, str]]) -> RubricRequest:
+    """Prepare one rubric prompt and reject oversized inputs before any judge calls."""
+    window = context_window(model)
     messages = rubric_messages(rubric, text, images)
     response_format = rubric_response_format(len(rubric.criterion))
-    encoding = tiktoken.get_encoding("o200k_base")
+    text_tokens, image_count = request_tokens(messages, response_format, tiktoken.get_encoding("o200k_base"))
+    image_reserve = image_count * IMAGE_RESERVE_TOKENS
     # tiktoken has no GPT-6 mapping yet. This is an estimate, not the API's exact
     # count: retain 10% plus 4k for tokenizer differences and protocol framing.
+    safety_reserve = math.ceil(text_tokens * 0.1) + SAFETY_BASE_TOKENS
+    required = text_tokens + image_reserve + safety_reserve + MAX_JUDGE_COMPLETION_TOKENS
+    context = {"context_window": window, "text_tokens_estimate": text_tokens,
+               "tokenizer": "o200k_base", "image_tokens_reserved": image_reserve,
+               "safety_tokens_reserved": safety_reserve,
+               "output_tokens_reserved": MAX_JUDGE_COMPLETION_TOKENS, "total_tokens_reserved": required}
+    if required > window:
+        raise ValueError(f"JobBench judge context budget exceeded: {json.dumps(context)}. "
+                         "No score was assigned.")
+    return RubricRequest(messages, response_format, context)
+
+
+def request_tokens(
+    messages: list[ChatCompletionMessageParam], response_format: ResponseFormatJSONSchema,
+    encoding: tiktoken.Encoding,
+) -> tuple[int, int]:
+    """Count the text tokens and attached images of one request."""
     texts = [json.dumps(response_format, ensure_ascii=False)]
     image_count = 0
     for message in messages:
@@ -91,20 +185,7 @@ def prepare_rubric(rubric: Rubric, text: str, model: str, images: list[tuple[str
                     texts.append(part["text"])
                 elif part["type"] == "image_url":
                     image_count += 1
-    text_tokens = sum(len(encoding.encode_ordinary(part)) for part in texts)
-    # Auto detail: reserve the full 30k-patch budget x 1.2 per image, rather
-    # than counting base64 as text. See the OpenAI images-vision guide.
-    image_reserve = image_count * 36_000
-    safety_reserve = math.ceil(text_tokens * 0.1) + 4096
-    required = text_tokens + image_reserve + safety_reserve + MAX_JUDGE_COMPLETION_TOKENS
-    context = {"context_window": context_window, "text_tokens_estimate": text_tokens,
-               "tokenizer": "o200k_base", "image_tokens_reserved": image_reserve,
-               "safety_tokens_reserved": safety_reserve,
-               "output_tokens_reserved": MAX_JUDGE_COMPLETION_TOKENS, "total_tokens_reserved": required}
-    if required > context_window:
-        raise ValueError(f"JobBench judge context budget exceeded: {json.dumps(context)}. "
-                         "No content was truncated and no score was assigned.")
-    return RubricRequest(messages, response_format, context)
+    return sum(len(encoding.encode_ordinary(part)) for part in texts), image_count
 
 
 def judge_implementation() -> dict:
@@ -214,7 +295,7 @@ def validate_judgment(content: str, criterion_count: int) -> RubricJudgment:
 def rubric_messages(
     rubric: Rubric, text: str, image_attachments: list[tuple[str, str]],
 ) -> list[ChatCompletionMessageParam]:
-    """Send the complete extracted text with the original criteria and vision selection."""
+    """Send the extracted text with the original criteria and vision selection."""
     rubric_text = rubric.rubric
     criteria_list_text = "\n".join(f"Criterion {index}: {criterion}" for index, criterion in enumerate(rubric.criterion))
     criterion_count = len(rubric.criterion)

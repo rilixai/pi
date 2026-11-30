@@ -224,18 +224,25 @@ use the upstream helpers. Saved score reports fingerprint the extractor and the
 judge adapter; scores from different evidence implementations must be compared
 by rejudging the same deliverables under both versions.
 
-The scorer sends all extracted text in the initial request for each rubric.
-There is no per-file or per-sheet character cap, no SQLite row sampling, and no
-evidence-reading tool or follow-up conversation. All rubric prompts are prepared
-and checked before any judge request starts. The verified GPT-6 Luna context
+The scorer sends all extracted text in the initial request for each rubric
+when it fits. There is no fixed per-file or per-sheet character cap, no SQLite
+row sampling, and no evidence-reading tool or follow-up conversation. When the
+complete text would exceed the tightest rubric's budget, only the largest files
+are shortened, to the single per-file token cap that makes every request fit;
+smaller files stay complete. A shortened file keeps whole lines from its start
+(two thirds) and end (one third) around a `[JUDGE INPUT TRUNCATED: ...]` marker.
+Its extraction record in `score.json` gets `judge_truncation` with total and kept
+tokens, and an informational `Judge input truncated: <path>` check reports it.
+All rubric prompts are prepared and checked before any judge request starts. The verified GPT-6 Luna context
 window is 1,050,000 tokens (OpenAI model documentation, checked 2026-11-18).
 The check counts the complete messages and JSON schema using `tiktoken`'s
 `o200k_base` encoding. This is an estimate: tiktoken has no GPT-6-specific mapping.
 It reserves an additional 10% of text tokens plus 4,096 for tokenizer differences
 and framing, 36,000 per selected image (the maximum auto-detail patch budget),
 and 64,000 for output including reasoning. The estimates and reserves appear in
-each rubric's `context` report and informational checks. A budget overflow raises
-an evaluation error before any requests, without truncation or a zero score.
+each rubric's `context` report and informational checks. If the request still
+overflows after shortening (for example, from images alone), it raises an
+evaluation error before any requests, without a zero score.
 Provider context-limit errors also propagate immediately. Changing the scorer
 requires reviewing the explicit model/vision budget in `prepare_rubric()`; unknown
 models fail closed rather than inheriting GPT-6 Luna's limit.
@@ -298,8 +305,8 @@ Before the workspace is deleted, including when Pi fails, a `pi.jobbench.workspa
 trace stage records every file the agent wrote outside `task_folder/`
 (deliverables and `scratch/`): text files inline (up to 200,000 characters each),
 and every file as a trace artifact under its SHA-256, up to 16 MiB per rollout.
-Judge inputs have no character cap; the separate trace preview limit above does
-not affect scoring. The standalone vendored `judge.py` CLI includes extraction
+Judge inputs are shortened only to fit the context window, as described above;
+the separate trace preview limit above does not affect scoring. The standalone vendored `judge.py` CLI includes extraction
 changes but retains upstream request/error handling. Use `.beaker/evaluate.py`
 or the Beaker scorer for the context guard and strict evaluation path.
 

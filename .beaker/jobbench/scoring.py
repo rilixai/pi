@@ -17,7 +17,7 @@ from beaker import CaseScore, Check, scoring_inference_target
 
 from .data import Expected, PROTOCOL
 from .execution import MAX_DELIVERABLE_BYTES
-from .judging import judge_implementation, judge_rubric, official_judge, prepare_rubric
+from .judging import judge_implementation, judge_rubric, official_judge, prepare_rubrics
 
 
 MAX_JUDGE_WORKERS = 10
@@ -72,7 +72,7 @@ def score_submission(
         rubric_results = []
         extraction: dict[str, Any] = {}
         if files:
-            text = official_judge.extract_all_file_contents(directory, extraction)
+            contents = official_judge.extract_file_contents(directory, extraction)
             images = official_judge.collect_image_attachments(directory)
             target = scoring_inference_target()
             selected_model = target.model if target is not None else configured_scorer_model()
@@ -92,7 +92,7 @@ def score_submission(
                 api_base, api_key, model = target.base_url, target.api_key, target.model
             # Check every rubric before starting any paid requests, including
             # rubrics whose criteria need the attached images.
-            requests = [prepare_rubric(rubric, text, selected_model, images) for rubric in expected.rubrics]
+            requests = prepare_rubrics(expected.rubrics, contents, selected_model, images, extraction)
             executor = ThreadPoolExecutor(max_workers=MAX_JUDGE_WORKERS)
             try:
                 futures = [
@@ -138,6 +138,16 @@ def score_submission(
                 group="Judge input", informational=True,
             )
             for rubric in rubric_results if "context" in rubric
+        )
+        checks += tuple(
+            Check(
+                name=f"Judge input truncated: {record['path']}",
+                verdict="fail",
+                message=(f"The judge saw {record['judge_truncation']['kept_tokens']:,} of "
+                         f"{record['judge_truncation']['tokens']:,} tokens: the start and end of the file."),
+                group="Judge input", informational=True,
+            )
+            for record in extraction.get("files", []) if "judge_truncation" in record
         )
         checks += (Check(
             name="Judge evidence implementation", verdict="pass",
