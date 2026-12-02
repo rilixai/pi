@@ -8,6 +8,7 @@ config_defaults:
     verifier_votes: 1
 integrations:
   pi-multiverse:
+    agent_key: pi-multiverse
     entrypoint: beaker_integration:integration
     package_import_root: .beaker
     source_dir: .
