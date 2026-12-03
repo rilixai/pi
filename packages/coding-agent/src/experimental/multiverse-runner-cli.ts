@@ -1,8 +1,10 @@
 // Persistent multi-turn JSONL subprocess entry point for MultiVerse evaluation.
 // Preload packages/coding-agent/src/experimental/source-resolver.ts.
-import { createInterface } from "node:readline";
+
 import { stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir } from "../config.ts";
 import { emitSessionShutdownEvent } from "../core/extensions/runner.ts";
 import { configureHttpDispatcher } from "../core/http-dispatcher.ts";
@@ -11,6 +13,7 @@ import { flushRawStdout, takeOverStdout, writeRawStdout } from "../core/output-g
 import { DefaultResourceLoader } from "../core/resource-loader.ts";
 import { createAgentSession } from "../core/sdk.ts";
 import { SettingsManager } from "../core/settings-manager.ts";
+import { builtInExtensions } from "../extensions/index.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
 
 takeOverStdout();
@@ -63,8 +66,7 @@ try {
 			process.chdir(cwd);
 			provider = String(req.provider ?? "openai");
 			modelId = String(req.model ?? "gpt-6-luna");
-			const appendSystemPrompt =
-				typeof req.appendSystemPrompt === "string" ? req.appendSystemPrompt : undefined;
+			const appendSystemPrompt = typeof req.appendSystemPrompt === "string" ? req.appendSystemPrompt : undefined;
 			const disableLocalTools = req.disableLocalTools !== false;
 
 			const keyCandidates = providerKeyEnv(provider);
@@ -93,6 +95,7 @@ try {
 				cwd,
 				agentDir,
 				settingsManager,
+				extensionFactories: builtInExtensions,
 				appendSystemPromptOverride:
 					appendSystemPrompt === undefined ? undefined : (base) => [...base, appendSystemPrompt],
 			});
@@ -106,15 +109,22 @@ try {
 				modelRuntime,
 				settingsManager,
 				resourceLoader,
-				...(disableLocalTools ? { tools: [] } : {}),
+				...(disableLocalTools ? { noTools: "builtin" } : {}),
 			});
 			session = created.session;
 			await session.bindExtensions({
 				mode: "print",
 				onError: (error) => console.error(`Extension error (${error.extensionPath}): ${error.error}`),
 			});
-			const activeTools = session.getActiveToolNames ? session.getActiveToolNames() : [];
-			emit({ type: "ready", provider, model: model.id, activeToolsCount: activeTools.length });
+			// MCP connects asynchronously. A ready response must mean the task can use MultiVerse.
+			const mcpDeadline = performance.now() + 20_000;
+			while (!session.getActiveToolNames().some((name) => name.startsWith("mcp__multiverse__"))) {
+				if (performance.now() >= mcpDeadline) {
+					throw new Error("MultiVerse MCP tools did not become available within 20 seconds.");
+				}
+				await delay(100, undefined, { signal: controller.signal });
+			}
+			emit({ type: "ready", provider, model: model.id, activeToolsCount: session.getActiveToolNames().length });
 		} else if (cmd === "turn") {
 			if (!session) throw new Error("Pi session not initialized before turn");
 			const prompt = String(req.prompt ?? "");
@@ -124,7 +134,8 @@ try {
 				await session.waitForIdle();
 				const newMessages = session.messages.slice(beforeLen);
 				const lastAssistant = [...newMessages].reverse().find((m) => m.role === "assistant");
-				const stopReason = lastAssistant && "stopReason" in lastAssistant ? String(lastAssistant.stopReason) : "stop";
+				const stopReason =
+					lastAssistant && "stopReason" in lastAssistant ? String(lastAssistant.stopReason) : "stop";
 				const errorMessage =
 					lastAssistant && "errorMessage" in lastAssistant && lastAssistant.errorMessage
 						? String(lastAssistant.errorMessage)
