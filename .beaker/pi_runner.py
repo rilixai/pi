@@ -20,6 +20,23 @@ from pi_runtime import NODE, log_tail, prepare_pi_checkout, stop_process
 
 _TRANSIENT_MARKERS = ("429", "rate limit", "timeout", "timed out", "502", "503", "504", "overloaded", "econnreset")
 _SCOREABLE_MARKERS = ("context", "too long", "token limit", "content_filter", "policy")
+_SUBPROCESS_STREAM_LIMIT = 1024 * 1024  # 1 MiB chunk buffer; _readline_unbounded removes any line-length cap.
+
+
+async def _readline_unbounded(stream: asyncio.StreamReader) -> bytes:
+    """Read one newline-delimited line from an asyncio StreamReader with no line-length limit."""
+    chunks: list[bytes] = []
+    while True:
+        try:
+            chunk = await stream.readuntil(b"\n")
+        except asyncio.IncompleteReadError as exc:
+            chunks.append(exc.partial)
+            return b"".join(chunks)
+        except asyncio.LimitOverrunError as exc:
+            chunks.append(await stream.readexactly(exc.consumed))
+        else:
+            chunks.append(chunk)
+            return b"".join(chunks)
 
 
 def _extract_pi_model_calls(
@@ -196,6 +213,7 @@ class PiCandidateSession:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=self._stderr_fh,
+            limit=_SUBPROCESS_STREAM_LIMIT,
             start_new_session=True,
         )
         reply = await self._rpc(
@@ -259,7 +277,7 @@ class PiCandidateSession:
         self._proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         await self._proc.stdin.drain()
         try:
-            line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=timeout)
+            line = await asyncio.wait_for(_readline_unbounded(self._proc.stdout), timeout=timeout)
         except TimeoutError as exc:
             await self.close()
             raise RetryableCaseError(f"Pi turn exceeded {timeout:.0f}s timeout") from exc
