@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     # Ship Node 24 + npm in hosted Python images as well as local environments.
     "nodejs-wheel-binaries==24.19.0",
-    "beaker-multiverse @ https://github.com/rilixai/beaker-multiverse/archive/5ccd749c4683b9ae504781f8f14f9d9dbced614e.tar.gz",
+    "beaker-multiverse @ https://github.com/rilixai/beaker-multiverse/archive/3175fb9b6ca2e7b9f2ae6cf9c3dc25a40ba2adcc.tar.gz",
 ]
 
 [dependency-groups]
