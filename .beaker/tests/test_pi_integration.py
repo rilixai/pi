@@ -11,7 +11,14 @@ from typing import Any
 
 import pytest
 import yaml
-from beaker import RetryableCaseError
+import beaker.tracing as beaker_tracing
+from beaker import CaseResult, RetryableCaseError
+from beaker.sdk.integration import (
+    PinnedDatasetInfo,
+    RolloutRuntime,
+    SetupRuntime,
+    validate_integration,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BEAKER_DIR = REPO_ROOT / ".beaker"
@@ -19,8 +26,9 @@ if str(BEAKER_DIR) not in sys.path:
     sys.path.insert(0, str(BEAKER_DIR))
 
 import beaker_integration  # noqa: E402
+from beaker_multiverse.data import MultiVerseCaseInput, MultiVerseExpected, MultiVerseRow  # noqa: E402
 from beaker_multiverse.errors import MAX_MODEL_CALLS_ALLOWED, TURN_TIMEOUT_SECONDS  # noqa: E402
-from beaker_multiverse.models import parse_model_spec  # noqa: E402
+from beaker_multiverse.models import DEFAULT_MODEL, parse_model_spec  # noqa: E402
 from pi_runner import (  # noqa: E402
     PiCandidateSession,
     _build_model_capabilities_payload,
@@ -529,3 +537,271 @@ async def test_live_node_runner_enforces_mid_turn_call_cap_and_timeout(
         stop_event.set()
         server.shutdown()
         server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 4. SetupRuntime.config cross-process forwarding to real RolloutRuntime
+# ---------------------------------------------------------------------------
+
+
+def _sample_multiverse_row(*, sim_dt: str = "2026-02-09T04:23:00-06:00") -> MultiVerseRow:
+    gcv = f"/// CURRENT DATETIME ///\n{sim_dt}\n"
+    task_input = MultiVerseCaseInput(
+        task_id="sample-001",
+        setting="ST",
+        query="List open invoices.",
+        available_services=["billing"],
+        setup_code="",
+        global_context_variables=gcv,
+    )
+    expected = MultiVerseExpected(
+        task_id="sample-001",
+        setting="ST",
+        query="List open invoices.",
+        available_services=["billing"],
+        setup_code="",
+        global_context_variables=gcv,
+    )
+    return MultiVerseRow(
+        task_id="sample-001",
+        setting="ST",
+        task_input=task_input,
+        expected=expected,
+    )
+
+
+def test_integration_validates_with_custom_setup() -> None:
+    validate_integration(beaker_integration.integration)
+    assert beaker_integration.integration.run_setup is beaker_integration.PiMultiVerseSetup
+
+
+@pytest.mark.asyncio
+async def test_setup_forwards_config_defaults_extra_to_real_rollout_runtime_and_run_case(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end SetupRuntime -> Case.input (JSON) -> real RolloutRuntime -> run_case."""
+    yaml_cfg = yaml.safe_load((BEAKER_DIR / "beaker.yaml").read_text(encoding="utf-8"))
+    yaml_extra = dict(yaml_cfg["config_defaults"]["extra"])
+    assert yaml_extra["agent_model"] == "openai:gpt-6-luna"
+    assert yaml_extra["user_simulator_model"] == "google:gemini-3.6-flash"
+    assert beaker_integration._load_beaker_yaml_extra() == yaml_extra
+
+    run_extra = {
+        **yaml_extra,
+        "agent_model": "openrouter:deepseek/deepseek-v4.1-flash-1017",
+        "verifier_votes": 3,
+    }
+
+    dataset = PinnedDatasetInfo(
+        name="multiverse-v1.1.0-full-pilot",
+        revision="rev-test",
+        split_row_counts={"train": 40, "test": 40},
+    )
+    setup_runtime = SetupRuntime(
+        run_id="run-config-test",
+        config=run_extra,
+        dataset=dataset,
+        _case_files_provider=lambda _cid: tmp_path,
+    )
+    row = _sample_multiverse_row(sim_dt="2026-02-09T04:23:00-06:00")
+    setup = beaker_integration.PiMultiVerseSetup()
+    base_cases = [c async for c in beaker_integration.MultiVerseSetup().load_cases(row, runtime=setup_runtime)]
+    cases = [c async for c in setup.load_cases(row, runtime=setup_runtime)]
+    assert len(cases) == 1
+    case = cases[0]
+    assert case.id == base_cases[0].id
+    assert case.files == base_cases[0].files
+    assert case.metadata == base_cases[0].metadata
+
+    # Simulate controller -> remote Modal worker JSON serialization boundary.
+    wire_case_input = json.loads(json.dumps(case.input))
+    assert wire_case_input[beaker_integration._RUN_CONFIG_INPUT_KEY] == run_extra
+    # Ensure MultiVerseCaseInput still validates cleanly even if passed directly.
+    assert MultiVerseCaseInput.model_validate(wire_case_input).task_id == "sample-001"
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeServerHandle:
+        def __init__(self, task: MultiVerseCaseInput, *, action_model: str) -> None:
+            self.task = task
+            self.action_model = action_model
+            self.mcp_url = "http://127.0.0.1:9999/mcp"
+            self.multiverse_root = None
+
+        async def __aenter__(self) -> _FakeServerHandle:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+    class _FakeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        async def start(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    async def _fake_run_episode(**kwargs: Any) -> CaseResult:
+        captured.append(
+            {
+                "task": kwargs["task"],
+                "server_action_model": kwargs["server"].action_model,
+                "session_kwargs": kwargs["session"].kwargs,
+                "extra": dict(kwargs["extra"]),
+            }
+        )
+        return CaseResult(
+            output={
+                "model": kwargs["session"].kwargs["model"].canonical,
+                "verifier_votes": int(kwargs["extra"].get("verifier_votes", 1)),
+            },
+            output_kind="record",
+            context={},
+        )
+
+    monkeypatch.setattr(
+        beaker_integration,
+        "build_multiverse_prompts",
+        lambda task, *, model_name: (f"sys:{model_name}", task.query),
+    )
+    monkeypatch.setattr(beaker_integration, "MultiVerseServerHandle", _FakeServerHandle)
+    monkeypatch.setattr(beaker_integration, "PiCandidateSession", _FakeSession)
+    monkeypatch.setattr(beaker_integration, "run_multiverse_episode", _fake_run_episode)
+
+    async with beaker_tracing.local_capture(tmp_path / "traces") as trace:
+        # 1. Real RolloutRuntime with model=None (NO .config attribute!): must honor forwarded extra.
+        real_runtime = RolloutRuntime(case_files_dir=tmp_path, trace=trace, model=None)
+        assert not hasattr(real_runtime, "config")
+
+        res1 = await beaker_integration.run_case(case_input=wire_case_input, runtime=real_runtime)
+        assert res1.output == {
+            "model": "openrouter:deepseek/deepseek-v4.1-flash-1017",
+            "verifier_votes": 3,
+        }
+        # Confirm case_input was NOT mutated in-place (critical for RetryableCaseError retries).
+        assert wire_case_input[beaker_integration._RUN_CONFIG_INPUT_KEY] == run_extra
+        res_retry = await beaker_integration.run_case(
+            case_input=wire_case_input, runtime=real_runtime
+        )
+        assert res_retry.output == res1.output
+
+        assert len(captured) == 2
+        first = captured[0]
+        assert first["server_action_model"] == "openrouter:deepseek/deepseek-v4.1-flash-1017"
+        assert (
+            first["session_kwargs"]["model"]
+            == parse_model_spec("openrouter:deepseek/deepseek-v4.1-flash-1017")
+        )
+        assert first["extra"] == run_extra
+
+        # 2. Real RolloutRuntime with explicit runtime.model: must override extra["agent_model"]
+        # while still forwarding user_simulator_model and verifier_votes.
+        override_runtime = RolloutRuntime(
+            case_files_dir=tmp_path,
+            trace=trace,
+            model="anthropic:claude-opus-5-5",
+        )
+        assert not hasattr(override_runtime, "config")
+        res_override = await beaker_integration.run_case(
+            case_input=wire_case_input, runtime=override_runtime
+        )
+        assert res_override.output == {
+            "model": "anthropic:claude-opus-5-5",
+            "verifier_votes": 3,
+        }
+        third = captured[2]
+        assert third["server_action_model"] == "anthropic:claude-opus-5-5"
+        assert third["session_kwargs"]["model"] == parse_model_spec("anthropic:claude-opus-5-5")
+        assert third["extra"]["user_simulator_model"] == "google:gemini-3.6-flash"
+        assert third["extra"]["verifier_votes"] == 3
+
+        # 3. Partial SetupRuntime.config override (e.g. --config '{"extra": {"verifier_votes": 5}}')
+        # preserves agent_model and user_simulator_model from .beaker/beaker.yaml.
+        partial_setup_runtime = SetupRuntime(
+            run_id="run-partial-config",
+            config={"verifier_votes": 5},
+            dataset=dataset,
+            _case_files_provider=lambda _cid: tmp_path,
+        )
+        partial_cases = [c async for c in setup.load_cases(row, runtime=partial_setup_runtime)]
+        partial_wire_input = json.loads(json.dumps(partial_cases[0].input))
+        res_partial = await beaker_integration.run_case(
+            case_input=partial_wire_input, runtime=real_runtime
+        )
+        assert res_partial.output == {
+            "model": "openai:gpt-6-luna",
+            "verifier_votes": 5,
+        }
+        assert captured[3]["extra"]["user_simulator_model"] == "google:gemini-3.6-flash"
+
+        # 4. Direct run_case with bare Case.input (no _beaker_run_config) and non-default beaker.yaml
+        # override honors beaker.yaml when runtime.model is None.
+        non_default_yaml_extra = {
+            "agent_model": "google:gemini-4-argon",
+            "user_simulator_model": "google:gemini-3.6-flash",
+            "verifier_votes": 1,
+        }
+        monkeypatch.setattr(
+            beaker_integration,
+            "_load_beaker_yaml_extra",
+            lambda: dict(non_default_yaml_extra),
+        )
+        bare_input = json.loads(json.dumps(base_cases[0].input))
+        res_yaml_only = await beaker_integration.run_case(
+            case_input=bare_input, runtime=real_runtime
+        )
+        assert res_yaml_only.output == {
+            "model": "google:gemini-4-argon",
+            "verifier_votes": 1,
+        }
+
+        # 5. Per-run SetupRuntime.config agent_model override beats beaker.yaml default.
+        alt_setup_runtime = SetupRuntime(
+            run_id="run-alt-extra-model",
+            config={"agent_model": "anthropic:claude-opus-5-5"},
+            dataset=dataset,
+            _case_files_provider=lambda _cid: tmp_path,
+        )
+        alt_cases = [c async for c in setup.load_cases(row, runtime=alt_setup_runtime)]
+        alt_wire_input = json.loads(json.dumps(alt_cases[0].input))
+        res_alt = await beaker_integration.run_case(
+            case_input=alt_wire_input, runtime=real_runtime
+        )
+        assert res_alt.output == {
+            "model": "anthropic:claude-opus-5-5",
+            "verifier_votes": 1,
+        }
+
+        # 6. Explicit agent_model=None in SetupRuntime.config clears non-default beaker.yaml
+        # override and falls back to beaker_multiverse.models.DEFAULT_MODEL.
+        cleared_setup_runtime = SetupRuntime(
+            run_id="run-cleared-model",
+            config={"agent_model": None},
+            dataset=dataset,
+            _case_files_provider=lambda _cid: tmp_path,
+        )
+        cleared_cases = [c async for c in setup.load_cases(row, runtime=cleared_setup_runtime)]
+        cleared_wire_input = json.loads(json.dumps(cleared_cases[0].input))
+        res_cleared = await beaker_integration.run_case(
+            case_input=cleared_wire_input, runtime=real_runtime
+        )
+        assert res_cleared.output == {
+            "model": parse_model_spec(DEFAULT_MODEL).canonical,
+            "verifier_votes": 1,
+        }
+
+        # 7. Prove SetupRuntime.config forwarding works purely via Case.input even when
+        # .beaker/beaker.yaml is absent inside a remote worker sandbox.
+        monkeypatch.setattr(beaker_integration, "_load_beaker_yaml_extra", lambda: {})
+        res_no_yaml = await beaker_integration.run_case(
+            case_input=wire_case_input, runtime=real_runtime
+        )
+        assert res_no_yaml.output == {
+            "model": "openrouter:deepseek/deepseek-v4.1-flash-1017",
+            "verifier_votes": 3,
+        }
+        assert captured[-1]["extra"] == run_extra
